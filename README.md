@@ -219,6 +219,9 @@ Two things that look like bugs and are not:
 
 ## Documentation
 
+[Studio 1824c + Ableton Live 11 on Linux: setup notes](SETUP-NOTES-LINUX.md): the complete
+recipe for the interface, PipeWire, Wine 11, WineASIO and low latency.
+
 | File | What is in it |
 |---|---|
 | [docs/MANUAL.md](docs/MANUAL.md) | User manual: every control, presets, troubleshooting |
