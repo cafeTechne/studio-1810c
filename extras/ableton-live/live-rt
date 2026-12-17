@@ -1,0 +1,23 @@
+#!/bin/sh
+# Gives Ableton Live's audio threads real-time priority while Live runs. Checks every
+# 5 s, because Live can create new threads after an audio reset; exits when Live does.
+# Priority 70 stays below PipeWire's own audio thread (88).
+PRIO=${LIVE_RT_PRIO:-70}
+sleep 5
+while :; do
+    found=0
+    for p in $(pgrep -f "Live 11 Suite.exe"); do
+        [ "$(cat /proc/$p/comm 2>/dev/null)" = MainThread ] || continue
+        found=1
+        for t in /proc/$p/task/*; do
+            case "$(cat "$t/comm" 2>/dev/null)" in
+                AudioCalc|data-loop*)
+                    tid=${t##*/}
+                    chrt -p "$tid" 2>/dev/null | grep -q -E "SCHED_(FIFO|RR)" ||
+                        chrt -f -p "$PRIO" "$tid" 2>/dev/null ;;
+            esac
+        done
+    done
+    [ $found = 1 ] || exit 0
+    sleep 5
+done

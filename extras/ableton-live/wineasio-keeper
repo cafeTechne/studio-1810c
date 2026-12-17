@@ -1,0 +1,70 @@
+#!/bin/bash
+# Keeps WineASIO working when Wine changes. Run by ableton-live before Live starts.
+#  - nothing changed: returns at once
+#  - Wine changed, or files missing/altered: rebuilds WineASIO from the local source (no
+#    downloads, no root), opens the new driver as a test, and only then switches to it
+#  - rebuild or test fails: keeps the previous version, and says so
+# Usage: wineasio-keeper [--force]      Log: ~/.local/lib/wineasio/keeper.log
+WINE_ROOT=${WINE_ROOT:-/opt/wine-stable}
+export WINEPREFIX=${WINEPREFIX:-$HOME/.wine-ableton} WINEDEBUG=-all
+SRC=${WINEASIO_SRC:-$HOME/.local/src/wineasio}
+LIB=${WINEASIO_LIB:-$HOME/.local/lib/wineasio}
+CHECK_SRC=$HOME/.local/share/wineasio-keeper/asio_check.c
+WINE=$WINE_ROOT/bin/wine
+STUB=$WINEPREFIX/drive_c/windows/system32/wineasio64.dll
+PE=x86_64-windows/wineasio.dll; SO=x86_64-unix/wineasio.dll.so
+mkdir -p "$LIB"
+log(){ echo "$(date '+%F %T') $*" >> "$LIB/keeper.log"; [ -t 1 ] && echo "$*"; return 0; }
+note(){ log "$1: $2"; [ -n "${KEEPER_QUIET:-}" ] || notify-send -a "Ableton Live" "$1" "$2" 2>/dev/null; }
+
+[ -x "$WINE" ] || { note "Wine not found" "$WINE is missing, so Live can't start."; exit 1; }
+ID="$("$WINE" --version) $(stat -c '%s-%Y' "$WINE_ROOT/lib/wine/x86_64-unix/ntdll.so")"
+
+healthy(){ [ "$(cat "$LIB/current/STAMP" 2>/dev/null)" = "$ID" ] &&
+    (cd "$LIB/current" && sha256sum -c --status SHA256) 2>/dev/null &&
+    cmp -s "$LIB/current/$PE" "$STUB"; }
+live_running(){ local p; for p in $(pgrep -f "Live 11 Suite.exe"); do
+    [ "$(cat /proc/$p/comm 2>/dev/null)" = MainThread ] && return 0; done; return 1; }
+# opens the driver from folder $1 as Live would; it must really come from that folder
+works(){ local d out; d=$(readlink -f "$1") || return 1
+    cp "$d/$PE" "$STUB" || return 1
+    out=$(WINEDLLPATH=$d timeout 180 pw-jack -s 48000 -p 128 "$WINE" "$d/asio_check.exe.so" 2>&1)
+    log "test $d: $(echo "$out" | tr -d '\r' | grep -E '^(LIB|OK|FAIL)' | tr '\n' ' ')"
+    echo "$out" | grep -qF "LIB $d/" && echo "$out" | grep -q '^OK '; }
+
+[ "${1:-}" != --force ] && healthy && exit 0
+exec 9> "$LIB/lock"; flock -w 300 9 || exit 1
+[ "${1:-}" != --force ] && healthy && exit 0
+live_running && [ -z "${KEEPER_TEST:-}" ] && { log "Live is running; not touching the driver"; exit 0; }
+
+[ -e "$LIB/current" ] && note "Checking Live's audio driver" "Wine or WineASIO changed. Live will open in a moment."
+log "rebuilding for: $ID"
+T=$(mktemp -d); trap 'rm -rf "$T"' EXIT
+N=$LIB/build-$(date +%Y%m%d-%H%M%S); mkdir -p "$N"/x86_64-{unix,windows}
+build(){ cp -a "$SRC" "$T/src" && cd "$T/src" || return 1
+    if grep -qE '^ *mlockall\(' asio.c; then echo "active mlockall: the memory-lock fix is missing"; return 1; fi
+    local I="-I$WINE_ROOT/include/wine -I$WINE_ROOT/include/wine/windows"
+    export PATH="$WINE_ROOT/bin:$PATH"
+    make clean; make 64 PREFIX="$WINE_ROOT" INCLUDE_PATH="-I. $I" &&
+    cp build64/wineasio64.dll.so "$N/$SO" && cp build64/wineasio64.dll "$N/$PE" &&
+    winegcc -m64 -O2 -o "$T/asio_check.exe" "$CHECK_SRC" $I -lole32 -luuid &&
+    cp "$T/asio_check.exe.so" "$N/"; }
+if ( build ) > "$LIB/build.log" 2>&1; then
+    if ! timeout 60 "$WINE" reg query 'HKLM\Software\ASIO\WineASIO' >/dev/null 2>&1; then
+        cp "$N/$PE" "$STUB"; WINEDLLPATH=$N timeout 120 "$WINE" regsvr32 /s wineasio64.dll
+    fi
+    if works "$N"; then
+        (cd "$N" && sha256sum "$PE" "$SO" asio_check.exe.so > SHA256); echo "$ID" > "$N/STAMP"
+        OLD=$(readlink -f "$LIB/current" 2>/dev/null)
+        ln -sfn "$N" "$LIB/.new" && mv -T "$LIB/.new" "$LIB/current"
+        for d in "$LIB"/build-*/; do d=${d%/}; [ "$d" = "$N" ] || [ "$d" = "$OLD" ] || rm -rf "$d"; done
+        log "now using $N"; exit 0
+    fi
+    why="the rebuilt version failed its test"
+else why="the rebuild failed (see $LIB/build.log)"; fi
+rm -rf "$N"
+if [ -e "$LIB/current/$SO" ] && (cd "$LIB/current" && sha256sum -c --status SHA256) && works "$LIB/current"; then
+    echo "$ID" > "$LIB/current/STAMP"
+    note "Live's audio driver is fine" "Kept the previous WineASIO, which still works: $why."; exit 0
+fi
+note "Live's audio driver needs attention" "WineASIO isn't working: $why. Live may open without sound."; exit 1

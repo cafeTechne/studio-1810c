@@ -28,7 +28,8 @@ Contents: [1 Interface](#1-the-interface) ·
 [8 Launcher](#8-launcher) ·
 [9 First start](#9-first-start) ·
 [10 Checks](#10-check-it) ·
-[11 Measurements](#11-measurements)
+[11 Measurements](#11-measurements) ·
+[12 Overnight updates](#12-run-updates-overnight)
 
 ## 1. The interface
 
@@ -208,8 +209,9 @@ WineASIO connects Live to PipeWire through its JACK interface.
 
 ```sh
 sudo apt install build-essential git libjack-jackd2-dev pipewire-jack
-git clone https://github.com/wineasio/wineasio.git
-cd wineasio
+mkdir -p ~/.local/src
+git clone https://github.com/wineasio/wineasio.git ~/.local/src/wineasio
+cd ~/.local/src/wineasio
 git checkout v1.3.0
 git submodule update --init
 ```
@@ -221,36 +223,13 @@ Live freezes or crashes as soon as WineASIO is selected:
 ```sh
 sed -i 's|^\( *\)mlockall(MCL_FUTURE);|\1/* mlockall(MCL_FUTURE); */|' asio.c
 grep -n mlockall asio.c     # should show the line commented out
+cd -
 ```
 
-Build the 64-bit driver against Wine 11:
-
-```sh
-PATH=/opt/wine-stable/bin:$PATH make 64 PREFIX=/opt/wine-stable \
-  INCLUDE_PATH="-I. -I/opt/wine-stable/include/wine -I/opt/wine-stable/include/wine/windows"
-```
-
-Install it. Wine 11 looks for the driver under its internal name, `wineasio.dll`,
-so the two links are required:
-
-```sh
-W=/opt/wine-stable/lib/wine
-sudo cp build64/wineasio64.dll    $W/x86_64-windows/
-sudo cp build64/wineasio64.dll.so $W/x86_64-unix/
-sudo ln -sf wineasio64.dll    $W/x86_64-windows/wineasio.dll
-sudo ln -sf wineasio64.dll.so $W/x86_64-unix/wineasio.dll.so
-```
-
-A Wine package update may remove these files. If WineASIO stops loading after an
-update, repeat the build and install steps.
-
-Register it in Live's Wine environment and set 18 inputs and 18 outputs:
+Set 18 inputs and 18 outputs:
 
 ```sh
 export WINEPREFIX="$HOME/.wine-ableton" WINEDEBUG=-all
-cp $W/x86_64-windows/wineasio64.dll "$WINEPREFIX/drive_c/windows/system32/"
-wine regsvr32 $W/x86_64-unix/wineasio64.dll.so
-
 K='HKCU\Software\Wine\WineASIO'
 wine reg add "$K" /v "Number of inputs"     /t REG_DWORD /d 18  /f
 wine reg add "$K" /v "Number of outputs"    /t REG_DWORD /d 18  /f
@@ -260,55 +239,54 @@ wine reg add "$K" /v "Fixed buffersize"     /t REG_DWORD /d 0   /f
 wine reg add "$K" /v "Preferred buffersize" /t REG_DWORD /d 128 /f
 ```
 
-## 8. Launcher
-
-Two small scripts in `~/.local/bin`. The first gives Live's audio threads
-real-time priority, because Wine did not do that by itself. It checks every
-5 seconds, since Live can create new threads after an audio reset, and it exits
-when Live does.
-
-`~/.local/bin/live-rt`:
+**Build and install it with `wineasio-keeper`.** The script keeps WineASIO in your
+home folder (`~/.local/lib/wineasio`), so it needs no administrator rights. Wine finds
+it there through `WINEDLLPATH`. From the checkout of this repository:
 
 ```sh
-#!/bin/sh
-# Priority 70 stays below PipeWire's own audio thread (88).
-PRIO=${LIVE_RT_PRIO:-70}
-sleep 5
-while :; do
-    found=0
-    for p in $(pgrep -f "Live 11 Suite.exe"); do
-        [ "$(cat /proc/$p/comm 2>/dev/null)" = MainThread ] || continue
-        found=1
-        for t in /proc/$p/task/*; do
-            case "$(cat "$t/comm" 2>/dev/null)" in
-                AudioCalc|data-loop*)
-                    tid=${t##*/}
-                    chrt -p "$tid" 2>/dev/null | grep -q -E "SCHED_(FIFO|RR)" ||
-                        chrt -f -p "$PRIO" "$tid" 2>/dev/null ;;
-            esac
-        done
-    done
-    [ $found = 1 ] || exit 0
-    sleep 5
-done
+mkdir -p ~/.local/bin ~/.local/share/wineasio-keeper
+install -m755 extras/ableton-live/wineasio-keeper ~/.local/bin/
+install -m644 extras/ableton-live/asio_check.c ~/.local/share/wineasio-keeper/
+~/.local/bin/wineasio-keeper
 ```
 
-`~/.local/bin/ableton-live`:
+The last line of its output should start with `now using`. The launcher in step 8 runs
+the script before every start of Live:
+
+- If nothing changed, it returns at once.
+- If Wine was updated or a driver file is damaged, it rebuilds WineASIO from
+  `~/.local/src/wineasio` without downloading anything. It then opens the new driver as
+  a test, and only switches to it if that works.
+- If the rebuild fails, it keeps the previous version when that still works, and shows a
+  notification either way.
+
+It writes a log to `~/.local/lib/wineasio/keeper.log`. A future major version of Wine
+may need a newer WineASIO, which the script cannot fetch.
+
+If you installed WineASIO into Wine's own folder before, delete those files. Wine
+prefers them over the copy in your home folder:
 
 ```sh
-#!/bin/sh
-BUF=${LIVE_BUFFER:-128}
-export WINEPREFIX="$HOME/.wine-ableton" WINEDEBUG=-all
-export WINEASIO_PREFERRED_BUFFERSIZE="$BUF"   # this, not pw-jack -p, decides Live's buffer
-cd "$WINEPREFIX/drive_c/ProgramData/Ableton/Live 11 Suite/Program" || exit 1
-"$HOME/.local/bin/live-rt" >/dev/null 2>&1 &
-exec pw-jack -s 48000 -p "$BUF" wine "Ableton Live 11 Suite.exe" "$@"
+sudo rm -f /opt/wine-stable/lib/wine/x86_64-*/wineasio*
+```
+
+## 8. Launcher
+
+Two more scripts from [`extras/ableton-live`](extras/ableton-live):
+
+- **`ableton-live`** starts Live with the right buffer size, driver folder and helpers.
+  WineASIO's own setting decides Live's buffer, not `pw-jack -p`, so it sets both.
+- **`live-rt`** gives Live's audio threads real-time priority, because Wine did not do
+  that by itself.
+
+```sh
+install -m755 extras/ableton-live/ableton-live extras/ableton-live/live-rt ~/.local/bin/
 ```
 
 Menu entry:
 
 ```sh
-chmod +x ~/.local/bin/live-rt ~/.local/bin/ableton-live
+mkdir -p ~/.local/share/applications
 cat > ~/.local/share/applications/ableton-live-11.desktop <<EOF
 [Desktop Entry]
 Type=Application
@@ -343,6 +321,7 @@ P=$(for p in $(pgrep -f "Live 11 Suite.exe"); do
       [ "$(cat /proc/$p/comm)" = MainThread ] && echo $p; done | head -1)
 
 grep -i "realtime priority" /proc/$P/limits                   # 95
+grep -o "/.*wineasio.*" /proc/$P/maps | sort -u               # ~/.local/lib/wineasio/...
 ls -l /proc/$P/fd | grep -c ntsync                            # more than 0 (about 70 here)
 ps -L -o cls=,rtprio=,comm= -p $P | sort | uniq -c            # AudioCalc: FF 70, data-loop.0: FF
 pw-link -l | grep -A1 "Ableton Live 11 Suite:out_1$"          # linked to the 1824c
@@ -381,3 +360,38 @@ missed deadlines at every buffer size, before real-time priority was set up.
 no missed deadline, at several buffer sizes, and once with Live closed. The cause
 is not known. These were short tests on one machine, so test your own setup
 before recording anything important.
+
+## 12. Run updates overnight
+
+Background updates can get in the way of a recording. One snap update ran in the same
+minute as a burst of clicks in the tests above. That does not prove it caused them, but
+updates are easy to move. These settings suit a computer that stays on overnight.
+
+Snap packages, between 3:00 and 4:00:
+
+```sh
+sudo snap set system refresh.timer=03:00-04:00
+snap refresh --time
+```
+
+Ubuntu packages, with the check at 3:00 and the installation at 3:30:
+
+```sh
+for x in "apt-daily 03:00" "apt-daily-upgrade 03:30"; do
+  set -- $x
+  sudo mkdir -p /etc/systemd/system/$1.timer.d
+  printf '[Timer]\nOnCalendar=\nOnCalendar=*-*-* %s\nRandomizedDelaySec=0\nPersistent=false\n' "$2" \
+    | sudo tee /etc/systemd/system/$1.timer.d/overnight.conf
+done
+sudo systemctl daemon-reload
+sudo systemctl restart apt-daily.timer apt-daily-upgrade.timer
+systemctl list-timers apt-daily.timer apt-daily-upgrade.timer
+```
+
+`Persistent=false` stops Ubuntu from catching up right after startup. The drawback is
+that a night with the computer off is skipped, so if that is usual for you, run
+`sudo apt update && sudo apt upgrade` by hand now and then. Ubuntu's automatic updates
+do not include Wine from WineHQ; that only changes when you upgrade it yourself.
+
+To undo this, delete the two `overnight.conf` files, run `sudo systemctl daemon-reload`,
+restart both timers, and run `sudo snap unset system refresh.timer`.

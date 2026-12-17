@@ -1,0 +1,11 @@
+#!/bin/sh
+# Ableton Live 11 Suite under Wine. LIVE_BUFFER=256 ableton-live uses another buffer size.
+BUF=${LIVE_BUFFER:-128}
+export WINEPREFIX="$HOME/.wine-ableton" WINEDEBUG=-all
+export WINEASIO_PREFERRED_BUFFERSIZE="$BUF"   # this, not pw-jack -p, decides Live's buffer
+# WineASIO lives in the home folder; wineasio-keeper rebuilds it there if Wine changes
+export WINEDLLPATH="$HOME/.local/lib/wineasio/current"
+"$HOME/.local/bin/wineasio-keeper" >/dev/null 2>&1
+cd "$WINEPREFIX/drive_c/ProgramData/Ableton/Live 11 Suite/Program" || exit 1
+"$HOME/.local/bin/live-rt" >/dev/null 2>&1 &
+exec pw-jack -s 48000 -p "$BUF" wine "Ableton Live 11 Suite.exe" "$@"
